@@ -252,8 +252,103 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  release:
+  # In-app self-update: update.json (url/size/sha256 of each updatable asset per target) and
+  # update.json.sig (one hex Ed25519 line per key over the exact bytes; Commander checks it
+  # against core/src/selfupdate.rs RELEASE_KEYS). Own job: the signing key never shares a job
+  # with the contents:write token or a third-party action, and only the runner's jq,
+  # sha256sum, basenc and openssl run near it (no checkout, no project code).
+  # The key is an environment secret: environment `release-signing`, deployment branches =
+  # main only: dispatch the release from main (`gh workflow run release` default), any other
+  # branch is refused by the environment. Without RELEASE_SIGNING_KEY: a notice, no update.json, the release goes out
+  # as before (Commander then says "This release has no in-app update").
+  selfupdate:
     needs: [resolve, build]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { path: dist, merge-multiple: true }
+      - name: "update.json (self-update manifest)"
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          v=${TAG#v}
+          # Versioned asset names carry the Cargo.toml version: it must be the tag's, or the
+          # unversioned Linux binary would be listed under the wrong version (clients would
+          # see "update available" forever).
+          for f in dist/commander-[0-9]*; do
+            [ -e "$f" ] || continue
+            n=${f#dist/commander-}
+            [ "${n%%-*}" = "$v" ] || { echo "::error::Cargo version != tag: $f is not $v"; exit 1; }
+          done
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          entry() { # <target> <kind> <asset file in dist/>: one manifest entry, or nothing
+            local f="dist/$3"
+            [ -f "$f" ] || { echo "::warning::no $3: no $1 $2 self-update in this release" >&2; return 0; }
+            jq -n --arg t "$1" --arg k "$2" --arg url "$base/$3" \
+              --argjson size "$(stat -c %s "$f")" --arg sha "$(sha256sum "$f" | cut -d' ' -f1)" \
+              '{($t): {($k): {url: $url, size: $size, sha256: $sha}}}'
+          }
+          # Asset names = the build job's package step. Not listed (release page instead):
+          # .msi (managed deployment), .deb/.rpm (package manager), macOS (not notarized).
+          mkdir -p out
+          {
+            for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+              entry "$t" setup "commander-$v-$t-setup.exe"
+              entry "$t" portable "commander-$v-$t-portable.exe"
+            done
+            t=x86_64-unknown-linux-gnu
+            entry "$t" appimage "commander-$v-$t.AppImage"
+            entry "$t" portable "commander-$t"
+          } | jq -s --arg v "$v" --arg notes "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
+                '{schema: 1, version: $v, notes: $notes, targets: (reduce .[] as $e ({}; . * $e))}' \
+            > out/update.json
+          cat out/update.json
+          if [ "$(jq '.targets | length' out/update.json)" = 0 ]; then
+            echo "::warning::no updatable assets: no update.json"; rm out/update.json
+          fi
+      # The one step that sees the key(s).
+      - name: "sign update.json"
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNING_KEY2: ${{ secrets.RELEASE_SIGNING_KEY2 }} # key rotation only, else empty
+        run: |
+          set -euo pipefail
+          [ -f out/update.json ] || exit 0
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::notice::RELEASE_SIGNING_KEY is not set (environment release-signing): no update.json, so no in-app update to this release"
+            rm -f out/update.json; exit 0
+          fi
+          umask 077
+          w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+          : > out/update.json.sig
+          for k in "$RELEASE_SIGNING_KEY" "${RELEASE_SIGNING_KEY2:-}"; do
+            k=${k//[[:space:]]/}
+            [ -n "$k" ] || continue
+            [[ $k =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::a release signing key is not 64 hex chars"; exit 1; }
+            # raw 32-byte Ed25519 seed (what `regindex keygen` writes) -> PKCS#8 DER private key
+            printf '302e020100300506032b657004220420%s' "$k" | tr a-f A-F | basenc --base16 -d > "$w/k.der"
+            openssl pkeyutl -sign -rawin -keyform DER -inkey "$w/k.der" -in out/update.json \
+              | od -An -v -tx1 | tr -d ' \n' >> out/update.json.sig
+            echo >> out/update.json.sig
+            rm -f "$w/k.der"
+          done
+          [ "$(grep -cE '^[0-9a-f]{128}$' out/update.json.sig)" -ge 1 ] || { echo "::error::no signature written"; exit 1; }
+          cat out/update.json.sig
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: selfupdate
+          path: out/*
+          if-no-files-found: ignore # no key yet: nothing to add to the release
+          retention-days: 1
+
+  release:
+    needs: [resolve, build, selfupdate]
     if: needs.resolve.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions: { contents: write }
