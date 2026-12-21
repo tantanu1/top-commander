@@ -294,7 +294,8 @@ jobs:
               '{($t): {($k): {url: $url, size: $size, sha256: $sha}}}'
           }
           # Asset names = the build job's package step. Not listed (release page instead):
-          # .msi (managed deployment), .deb/.rpm (package manager), macOS (not notarized).
+          # .msi (managed deployment), .deb/.rpm (package manager), bare macOS binaries.
+          # macOS: the notarized dmg (the client also checks codesign/team/spctl of the app).
           mkdir -p out
           {
             for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
@@ -304,6 +305,9 @@ jobs:
             t=x86_64-unknown-linux-gnu
             entry "$t" appimage "commander-$v-$t.AppImage"
             entry "$t" portable "commander-$t"
+            for t in aarch64-apple-darwin x86_64-apple-darwin; do
+              entry "$t" dmg "commander-$v-$t.dmg"
+            done
           } | jq -s --arg v "$v" --arg notes "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
                 '{schema: 1, version: $v, notes: $notes, targets: (reduce .[] as $e ({}; . * $e))}' \
             > out/update.json
