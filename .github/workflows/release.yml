@@ -281,4 +281,4 @@ jobs:
 
             If Commander ever closes unexpectedly, please attach %APPDATA%\commander\crash.log (Linux/macOS: ~/.config/commander/crash.log) to the bug report.
 
-            macOS .dmg is ad-hoc signed, not notarized: right-click Commander.app > Open on first launch.
+            macOS .dmg is signed with a Developer ID and notarized by Apple: open it and drag Commander to Applications.

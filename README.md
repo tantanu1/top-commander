@@ -119,8 +119,7 @@ The installers contain **only the app**. Plugins are a one-click install from
 [commander-plugins releases](https://github.com/tantanu1/commander-plugins/releases)
 ([how](docs/INSTALL-PLUGINS.md)).
 
-macOS: the `.dmg` is ad-hoc signed, not notarized. The first time, right-click `Commander.app` and
-choose **Open**.
+macOS: the `.dmg` is signed with a Developer ID and notarized by Apple, so it opens normally.
 
 **Updates:** Help › Check for updates asks GitHub for the newest release, only when you run it (or
 opt in to a check on start), and links to the release page. A one-click "Update now" (signed
