@@ -127,6 +127,7 @@ jobs:
           if [ -f app/tests/exe_icon.rs ]; then COMMANDER_EXE="$PWD/target/${{ matrix.target }}/release/commander.exe" cargo test -p commander --test exe_icon; fi
       - name: package (binary + installer)
         shell: bash
+        timeout-minutes: 180
         env: # macOS Developer ID signing + notarization; unset (or another OS): ad-hoc, as before
           MACOS_CERT_P12: ${{ runner.os == 'macOS' && secrets.MACOS_CERT_P12 || '' }}
           MACOS_CERT_PASSWORD: ${{ runner.os == 'macOS' && secrets.MACOS_CERT_PASSWORD || '' }}
@@ -208,7 +209,12 @@ jobs:
             notarize() { # $1: zip or dmg; fails the job unless Apple accepts it
               [ -n "$id" ] || return 0
               local k=(--key "$RUNNER_TEMP/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID") out sid
-              out=$(xcrun notarytool submit "$1" "${k[@]}" --wait --timeout 45m --output-format json) || true
+              # notarytool's own --timeout once hung 5 h on a dmg (v0.0.72 dry run): hard 40 min cap via perl alarm, one retry.
+              for try in 1 2; do
+                out=$(perl -e 'alarm shift; exec @ARGV' 2400 xcrun notarytool submit "$1" "${k[@]}" --wait --timeout 35m --output-format json) || true
+                echo "$out" | grep -q '"status" *:' && break
+                echo "::warning::notarytool gave no status for $1 (try $try)"
+              done
               echo "$out"
               echo "$out" | grep -q '"status" *: *"Accepted"' && return 0
               sid=$(echo "$out" | sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' | head -1)
