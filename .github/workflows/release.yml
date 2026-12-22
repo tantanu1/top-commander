@@ -245,6 +245,18 @@ jobs:
               fi
             done ;;
           esac
+      # The signed, notarized .app must start, list both panels, paint and quit (smoke exits 1
+      # if the first listings take > 20 s; perl alarm kills a hang). Older tags: no .app, skip.
+      - if: runner.os == 'macOS'
+        name: macOS smoke (signed .app launches, lists, paints, quits)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          a=dmg-${{ matrix.target }}/Commander.app/Contents/MacOS/commander
+          if [ ! -x "$a" ]; then echo "::warning::no Commander.app in this source ref: smoke skipped"; exit 0; fi
+          perl -e 'alarm shift; exec @ARGV' 120 "$a" --smoke "$HOME" /
+          perl -e 'alarm shift; exec @ARGV' 120 "$a" --shot "$RUNNER_TEMP/mac-smoke.png" "$HOME" /
+          test -s "$RUNNER_TEMP/mac-smoke.png"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: "commander-${{ matrix.target }}"
