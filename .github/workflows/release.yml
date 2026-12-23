@@ -221,35 +221,49 @@ jobs:
               [ -n "$sid" ] && xcrun notarytool log "$sid" "${k[@]}" || true
               echo "::error::notarization of $1 not accepted"; return 1
             }
-            for t in ${{ matrix.target }} ${{ matrix.extra }}; do b=target/$t/release/commander
-              cp $b dist/commander-$t
-              sign dist/commander-$t
-              if [ ! -f packaging/macos/Info.plist ]; then skip packaging/macos .dmg; exit 0; fi
+            arch="${{ matrix.target }} ${{ matrix.extra }}"; u=universal-apple-darwin
+            for t in $arch; do cp target/$t/release/commander dist/commander-$t; sign dist/commander-$t; done
+            if [ ! -f packaging/macos/Info.plist ]; then skip packaging/macos .dmg; exit 0; fi
+            # Universal app: the bundle's only Mach-O is MacOS/commander; lipo both arch builds into it.
+            mkdir -p target/$u/release
+            lipo -create -output target/$u/release/commander $(for t in $arch; do echo target/$t/release/commander; done)
+            lipo -info target/$u/release/commander
+            for t in $arch $u; do b=target/$t/release/commander
               c=dmg-$t/Commander.app/Contents; mkdir -p $c/MacOS $c/Resources
               cp $b $c/MacOS/; cp packaging/macos/commander.icns $c/Resources/
               for f in LICENSE.txt THIRD-PARTY-NOTICES.txt; do if [ -f $f ]; then cp $f $c/Resources/; fi; done
               sed "s/@VERSION@/$v/" packaging/macos/Info.plist > $c/Info.plist
               sign dmg-$t/Commander.app
               codesign --verify --deep --strict --verbose=2 dmg-$t/Commander.app; find dmg-$t/Commander.app
-              if [ -n "$id" ]; then # one submission notarizes the app and the bare binary
-                n=notary-$t; mkdir $n; cp -R dmg-$t/Commander.app dist/commander-$t $n/
-                ditto -c -k --keepParent $n $n.zip
-                notarize $n.zip
-                xcrun stapler staple dmg-$t/Commander.app # the bare binary cannot be stapled: checked online
-                rm -rf $n $n.zip
-              fi
+            done
+            if [ -n "$id" ]; then # one submission notarizes all three apps and both bare binaries
+              n=notary; mkdir $n
+              for t in $arch $u; do mkdir $n/$t; cp -R dmg-$t/Commander.app $n/$t/; done
+              for t in $arch; do cp dist/commander-$t $n/; done
+              ditto -c -k --keepParent $n $n.zip
+              notarize $n.zip
+              for t in $arch $u; do xcrun stapler staple dmg-$t/Commander.app; done # bare binaries cannot be stapled: checked online
+              rm -rf $n $n.zip
+            fi
+            for t in $arch $u; do
               ln -s /Applications dmg-$t/Applications
               for i in 1 2 3; do # hdiutil is flaky on hosted runners
                 hdiutil create -volname Commander -srcfolder dmg-$t -ov -format UDZO dist/commander-$v-$t.dmg && break
                 [ $i = 3 ] && exit 1; sleep 10
               done
-              if [ -n "$id" ]; then
-                codesign --force --timestamp -s "$id" dist/commander-$v-$t.dmg
-                notarize dist/commander-$v-$t.dmg
+              if [ -n "$id" ]; then codesign --force --timestamp -s "$id" dist/commander-$v-$t.dmg; fi
+            done
+            if [ -n "$id" ]; then # the three dmg submissions run in parallel
+              pids=""
+              for t in $arch $u; do notarize dist/commander-$v-$t.dmg > notary-$t.log 2>&1 & pids="$pids $!"; done
+              fail=0; for p in $pids; do wait $p || fail=1; done
+              for t in $arch $u; do cat notary-$t.log; rm -f notary-$t.log; done
+              [ $fail = 0 ]
+              for t in $arch $u; do
                 xcrun stapler staple dist/commander-$v-$t.dmg
                 spctl -a -vvv -t open --context context:primary-signature dist/commander-$v-$t.dmg
-              fi
-            done ;;
+              done
+            fi ;;
           esac
       # The signed, notarized .app must start, list both panels, paint and quit (smoke exits 1
       # if the first listings take > 20 s; perl alarm kills a hang). Older tags: no .app, skip.
@@ -263,6 +277,13 @@ jobs:
           perl -e 'alarm shift; exec @ARGV' 120 "$a" --smoke "$HOME" /
           perl -e 'alarm shift; exec @ARGV' 120 "$a" --shot "$RUNNER_TEMP/mac-smoke.png" "$HOME" /
           test -s "$RUNNER_TEMP/mac-smoke.png"
+          # Universal .app: both slices present; native slice runs, Intel slice too under Rosetta.
+          u=dmg-universal-apple-darwin/Commander.app/Contents/MacOS/commander
+          lipo -info "$u"; lipo "$u" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict --verbose=2 dmg-universal-apple-darwin/Commander.app
+          perl -e 'alarm shift; exec @ARGV' 120 "$u" --smoke "$HOME" /
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then perl -e 'alarm shift; exec @ARGV' 120 arch -x86_64 "$u" --smoke "$HOME" /
+          else echo "::warning::no Rosetta on this runner: x86_64 slice not launched"; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: "commander-${{ matrix.target }}"
@@ -387,7 +408,7 @@ jobs:
             ${{ needs.resolve.outputs.notes }}
 
             ## Downloads
-            Commander ${{ needs.resolve.outputs.tag }}: Windows (setup.exe = recommended installer, no admin needed; .msi for managed/enterprise deployment; commander-<v>-<target>-portable.exe = portable, no install), Linux (binary, .deb, .rpm, .AppImage), macOS (binary, .dmg).
+            Commander ${{ needs.resolve.outputs.tag }}: Windows (setup.exe = recommended installer, no admin needed; .msi for managed/enterprise deployment; commander-<v>-<target>-portable.exe = portable, no install), Linux (binary, .deb, .rpm, .AppImage), macOS (binary, .dmg per CPU, or commander-<v>-universal-apple-darwin.dmg for Apple Silicon and Intel).
             The installers contain the app only. Plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs) are open source and released separately: https://github.com/tantanu1/commander-plugins/releases (one zip per plugin, <id>-<plugin version>-<target>.zip, or commander-plugins-<version>-<target>.zip with all of them). Drag a zip onto a Commander panel and confirm the install (no restart needed), or use Configuration > Options > Plugins > Install from file / Browse registry, or unzip it into your user plugin folder (%APPDATA%\commander\plugins on Windows, ~/.config/commander/plugins on Linux/macOS) and restart. Guide: https://github.com/tantanu1/commander-plugins/blob/main/docs/INSTALL-PLUGINS.md. Use the plugin release with the same tag as the app (or older): plugins need a Commander at least as new as the one they were built with.
 
             How to use plugins:
